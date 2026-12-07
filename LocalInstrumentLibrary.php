@@ -154,34 +154,13 @@ class LocalInstrumentLibrary extends AbstractExternalModule
         $csvContent = $zip->getFromName('instrument.csv');
         $zip->close();
 
-        $lines = explode("\n", $csvContent);
-        $firstLine = true;
-        $nameIdx = 0;
-        $typeIdx = 3;
-        $labelIdx = 4;
         $fields = [];
-
-        foreach ($lines as $line) {
-            $row = str_getcsv($line, ",", '"', "\\");
-            if (empty($row) || count($row) < 2) continue;
-            if ($firstLine) {
-                $headers = array_map('trim', $row);
-                $nameIdx = array_search("Variable / Field Name", $headers);
-                $typeIdx = array_search("Field Type", $headers);
-                $labelIdx = array_search("Field Label", $headers);
-                if ($nameIdx === false) $nameIdx = 0;
-                if ($typeIdx === false) $typeIdx = 3;
-                if ($labelIdx === false) $labelIdx = 4;
-                $firstLine = false;
-                continue;
-            }
-            $var = trim($row[$nameIdx] ?? '');
-            if (empty($var)) continue;
-            if (strtolower($var) === 'record_id') {
+        foreach ($this->parseInstrumentCsv((string)$csvContent) as $field) {
+            if (strtolower($field['field_name']) === 'record_id') {
                 unlink($tempFile);
                 return ['status' => 'error', 'message' => 'The instrument CSV contains a "record_id" field. Please remove it before submitting.'];
             }
-            $fields[] = ['label' => $row[$labelIdx] ?? '', 'variable' => $var, 'type' => $row[$typeIdx] ?? ''];
+            $fields[] = ['label' => $field['field_label'], 'variable' => $field['field_name'], 'type' => $field['field_type']];
         }
 
         $storage_pid = $this->getSystemSetting("storage_project");
@@ -211,7 +190,7 @@ class LocalInstrumentLibrary extends AbstractExternalModule
         if (empty($metadata)) return ['status' => 'error', 'message' => 'Instrument not found or has no fields.'];
 
         $fp = fopen('php://temp', 'r+');
-        fputcsv($fp, ["Variable / Field Name", "Form Name", "Section Header", "Field Type", "Field Label", "Choices, Calculations, OR Slider Labels", "Field Note", "Text Validation Type OR Show Slider Number", "Text Validation Min", "Text Validation Max", "Identifier?", "Branching Logic", "Required?", "Custom Alignment", "Question Number", "Matrix Group Name", "Matrix Ranking?", "Field Annotation"], ",", '"', "\\");
+        fputcsv($fp, ["Variable / Field Name", "Form Name", "Section Header", "Field Type", "Field Label", "Choices, Calculations, OR Slider Labels", "Field Note", "Text Validation Type OR Show Slider Number", "Text Validation Min", "Text Validation Max", "Identifier?", "Branching Logic (Show field only if...)", "Required Field?", "Custom Alignment", "Question Number (surveys only)", "Matrix Group Name", "Matrix Ranking?", "Field Annotation"], ",", '"', '');
 
         $fields = [];
         foreach ($metadata as $f) {
@@ -223,7 +202,7 @@ class LocalInstrumentLibrary extends AbstractExternalModule
                 $f['text_validation_max'] ?? '', $f['identifier'] ?? '', $f['branching_logic'] ?? '',
                 $f['required_field'] ?? '', $f['custom_alignment'] ?? '', $f['question_number'] ?? '',
                 $f['matrix_group_name'] ?? '', $f['matrix_ranking'] ?? '', $f['field_annotation'] ?? ''
-            ], ",", '"', "\\");
+            ], ",", '"', '');
             $fields[] = ['label' => $f['field_label'] ?? '', 'variable' => $f['field_name'] ?? '', 'type' => $f['field_type'] ?? ''];
         }
         rewind($fp);
@@ -394,6 +373,101 @@ class LocalInstrumentLibrary extends AbstractExternalModule
         }
     }
 
+    private function parseInstrumentCsv(string $csvContent): array
+    {
+        if (trim($csvContent) === '') return [];
+        if (substr($csvContent, 0, 3) === "\xEF\xBB\xBF") $csvContent = substr($csvContent, 3);
+        $csvContent = str_replace(["\r\n", "\r"], "\n", $csvContent);
+
+        $fp = fopen('php://temp', 'r+');
+        fwrite($fp, $csvContent);
+        rewind($fp);
+
+        $delimiter = ',';
+        $headerRow = fgetcsv($fp, 0, $delimiter, '"', '');
+        if ($headerRow === false) {
+            fclose($fp);
+            return [];
+        }
+        if (substr_count(implode($delimiter, $headerRow), "\t") > 6) {
+            rewind($fp);
+            $delimiter = "\t";
+            $headerRow = fgetcsv($fp, 0, $delimiter, '"', '');
+            if ($headerRow === false) {
+                fclose($fp);
+                return [];
+            }
+        }
+
+        $headerAliases = [
+            'field_name' => ['variable / field name', 'field_name'],
+            'form_name' => ['form name', 'form_name'],
+            'section_header' => ['section header', 'section_header'],
+            'field_type' => ['field type', 'field_type'],
+            'field_label' => ['field label', 'field_label'],
+            'select_choices_or_calculations' => ['choices, calculations, or slider labels', 'select_choices_or_calculations'],
+            'field_note' => ['field note', 'field_note'],
+            'text_validation_type_or_show_slider_number' => ['text validation type or show slider number', 'text_validation_type_or_show_slider_number'],
+            'text_validation_min' => ['text validation min', 'text_validation_min'],
+            'text_validation_max' => ['text validation max', 'text_validation_max'],
+            'identifier' => ['identifier?', 'identifier'],
+            'branching_logic' => ['branching logic (show field only if...)', 'branching logic', 'branching_logic'],
+            'required_field' => ['required field?', 'required?', 'required_field'],
+            'custom_alignment' => ['custom alignment', 'custom_alignment'],
+            'question_number' => ['question number (surveys only)', 'question number', 'question_number'],
+            'matrix_group_name' => ['matrix group name', 'matrix_group_name'],
+            'matrix_ranking' => ['matrix ranking?', 'matrix_ranking'],
+            'field_annotation' => ['field annotation', 'field_annotation'],
+        ];
+
+        $normalizedHeaders = [];
+        foreach ($headerRow as $idx => $h) {
+            $norm = strtolower(trim((string)$h));
+            if ($norm !== '' && !isset($normalizedHeaders[$norm])) $normalizedHeaders[$norm] = $idx;
+        }
+
+        $col_map = [];
+        $pos = 0;
+        foreach ($headerAliases as $key => $aliases) {
+            $foundIdx = null;
+            foreach ($aliases as $alias) {
+                if (isset($normalizedHeaders[$alias])) {
+                    $foundIdx = $normalizedHeaders[$alias];
+                    break;
+                }
+            }
+            $col_map[$key] = $foundIdx ?? $pos;
+            $pos++;
+        }
+
+        $hasFormulaProtection = class_exists('CsvFormulaProtection');
+        $rows = [];
+        while (($row = fgetcsv($fp, 0, $delimiter, '"', '')) !== false) {
+            if (empty($row) || (count($row) === 1 && trim((string)($row[0] ?? '')) === '')) continue;
+            $field = [];
+            foreach ($col_map as $key => $idx) {
+                $val = (string)($row[$idx] ?? '');
+                if ($hasFormulaProtection) $val = $this->decodeCsvFormulaCell($val);
+                $field[$key] = $val;
+            }
+            $field['field_name'] = trim($field['field_name']);
+            if ($field['field_name'] === '') continue;
+            $rows[] = $field;
+        }
+
+        fclose($fp);
+        return $rows;
+    }
+
+    private function decodeCsvFormulaCell(string $value): string
+    {
+        if (strlen($value) > 1 && $value[0] === "'"
+            && ($value[1] === "'" || in_array(substr(ltrim(substr($value, 1)), 0, 1), ['=', '+', '-', '@'], true))) {
+            return substr($value, 1);
+        }
+        return $value;
+    }
+
     private function handleInstallAction($payload, $project_id)
     {
         $inst_id = $payload['id'] ?? null;
@@ -408,26 +482,7 @@ class LocalInstrumentLibrary extends AbstractExternalModule
         }
         if (!$target_inst) return ['status' => 'error', 'message' => 'Instrument not found in library.'];
 
-        $metadata = $this->getMetadata($project_id);
-        $all_instruments = [];
-        $all_fields = [];
-        if (is_array($metadata)) {
-            foreach ($metadata as $field) {
-                $all_instruments[$field['form_name']] = $field['form_name'];
-                $all_fields[] = $field['field_name'];
-            }
-        }
-
-        $errors = [];
-        if (isset($all_instruments[$inst_id])) $errors[] = "An instrument named '$inst_id' already exists in this project.";
-
-        $overlapping = array_filter(array_column($target_inst['fields'], 'variable'), fn($v) => in_array($v, $all_fields));
-        if (!empty($overlapping)) $errors[] = "The following field names already exist in this project: " . implode(', ', $overlapping) . ".";
-        if (!empty($errors)) return ['status' => 'error', 'message' => "Cannot install. " . implode(' ', $errors)];
-
-        $current_dd = $this->getMetadata($project_id);
         $new_fields = [];
-
         if (empty($target_inst['is_demo'])) {
             $doc_id = null;
             if (!empty($target_inst['versions']) && is_array($target_inst['versions'])) {
@@ -455,39 +510,33 @@ class LocalInstrumentLibrary extends AbstractExternalModule
             }
 
             if (!empty($csvContent)) {
-                $lines = explode("\n", $csvContent);
-                $firstLine = true;
-                $col_map = [];
-                $header_field_map = [
-                    "Variable / Field Name" => "field_name", "Form Name" => "form_name", "Section Header" => "section_header",
-                    "Field Type" => "field_type", "Field Label" => "field_label", "Choices, Calculations, OR Slider Labels" => "select_choices_or_calculations",
-                    "Field Note" => "field_note", "Text Validation Type OR Show Slider Number" => "text_validation_type_or_show_slider_number",
-                    "Text Validation Min" => "text_validation_min", "Text Validation Max" => "text_validation_max", "Identifier?" => "identifier",
-                    "Branching Logic" => "branching_logic", "Required?" => "required_field", "Custom Alignment" => "custom_alignment",
-                    "Question Number" => "question_number", "Matrix Group Name" => "matrix_group_name", "Matrix Ranking?" => "matrix_ranking", "Field Annotation" => "field_annotation"
-                ];
-
-                foreach ($lines as $line) {
-                    $row = str_getcsv($line, ",", '"', "\\");
-                    if (empty($row) || count($row) < 2) continue;
-                    if ($firstLine) {
-                        $headers = array_map('trim', $row);
-                        foreach ($header_field_map as $header => $key) {
-                            $idx = array_search($header, $headers);
-                            $col_map[$key] = ($idx !== false) ? $idx : count($col_map);
-                        }
-                        $firstLine = false;
-                        continue;
-                    }
-                    $var = trim($row[$col_map['field_name']] ?? '');
-                    if (empty($var) || strtolower($var) === 'record_id') continue;
-                    $field = [];
-                    foreach ($col_map as $key => $idx) $field[$key] = $row[$idx] ?? '';
+                foreach ($this->parseInstrumentCsv((string)$csvContent) as $field) {
+                    if (strtolower($field['field_name']) === 'record_id') continue;
                     if (empty($field['form_name'])) $field['form_name'] = $inst_id;
                     $new_fields[] = $field;
                 }
             }
         }
+
+        $current_dd = $this->getMetadata($project_id);
+        if (!is_array($current_dd)) $current_dd = [];
+        $all_instruments = [];
+        $all_fields = [];
+        foreach ($current_dd as $field) {
+            $all_instruments[$field['form_name']] = $field['form_name'];
+            $all_fields[] = $field['field_name'];
+        }
+
+        $errors = [];
+        $form_names_to_check = !empty($new_fields) ? array_values(array_unique(array_column($new_fields, 'form_name'))) : [$inst_id];
+        foreach ($form_names_to_check as $fn) {
+            if (isset($all_instruments[$fn])) $errors[] = "An instrument named '$fn' already exists in this project.";
+        }
+
+        $candidateFields = !empty($new_fields) ? array_column($new_fields, 'field_name') : array_column($target_inst['fields'] ?? [], 'variable');
+        $overlapping = array_filter($candidateFields, fn($v) => in_array($v, $all_fields));
+        if (!empty($overlapping)) $errors[] = "The following field names already exist in this project: " . implode(', ', $overlapping) . ".";
+        if (!empty($errors)) return ['status' => 'error', 'message' => "Cannot install. " . implode(' ', $errors)];
 
         if (empty($new_fields)) {
             $new_fields[] = [
